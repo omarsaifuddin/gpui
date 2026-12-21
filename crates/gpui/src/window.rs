@@ -5880,7 +5880,47 @@ impl Window {
         Ok(())
     }
 
-    /// Paint a surface into the scene for the next frame at the current z-index.
+    /// Paint GPU content the application renders itself into the scene for the next frame at
+    /// the current z-index: a texture, or an offscreen pass the renderer runs on its device
+    /// before drawing the frame ([`SurfaceSource`]). Drawn like an image: the whole texture
+    /// over `bounds`, clipped to the content mask, with rounded corners, the element opacity
+    /// and the surface's [`AlphaMode`]. Colour values are taken as GPUI's (gamma-encoded);
+    /// an sRGB view's texels are encoded again after the sampler decodes them.
+    ///
+    /// The texture is mapped to the bounds as snapped to device pixels: render it at
+    /// [`Window::snapped_size`] for one texel per pixel. Each renderer draws its own kinds of
+    /// source and skips others with a warning. The application must finish writing a texture
+    /// before the frame is drawn; a pass runs in GPUI's own frame.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_gpu_surface(&mut self, surface: crate::PaintGpuSurface) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let bounds = self.snap_bounds(surface.bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            corner_radii: surface.corner_radii.scale(scale_factor),
+            opacity: self.element_opacity(),
+            alpha_mode: surface.alpha_mode,
+            source: surface.source,
+        });
+    }
+
+    /// The size in device pixels of `bounds` as GPUI snaps them (both edges rounded to device
+    /// pixels), which a surface's texture should have for one texel per pixel.
+    pub fn snapped_size(&self, bounds: Bounds<Pixels>) -> Size<DevicePixels> {
+        let snapped = self.snap_bounds(bounds);
+        size(
+            DevicePixels(snapped.size.width.0 as i32),
+            DevicePixels(snapped.size.height.0 as i32),
+        )
+    }
+
+    /// Paint a Core Video frame into the scene for the next frame at the current z-index.
+    /// See [`Window::paint_gpu_surface`].
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -5889,18 +5929,37 @@ impl Window {
         bounds: Bounds<Pixels>,
         image_buffer: CFRetained<CVPixelBuffer>,
     ) {
-        use crate::PaintSurface;
+        self.paint_gpu_surface(crate::gpu_surface(bounds, image_buffer));
+    }
 
-        self.invalidator.debug_assert_paint();
+    /// Paint an offscreen Metal pass, encoded before the window pass. See
+    /// [`Window::paint_gpu_surface`].
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn paint_metal_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        frame: std::sync::Arc<dyn crate::MetalSurface>,
+    ) {
+        self.paint_gpu_surface(crate::gpu_surface(bounds, frame));
+    }
 
-        let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snapped_content_mask();
-        self.rendered_frame.insert_primitive(PaintSurface {
-            order: 0,
-            bounds,
-            content_mask,
-            image_buffer,
-        });
+    /// Paint a texture into the scene for the next frame at the current z-index, filling
+    /// `bounds` and clipped to the content mask, like an image with straight alpha. See
+    /// [`Window::paint_gpu_surface`].
+    ///
+    /// `texture` must be a shader resource view of a 2D texture (its most detailed mip is
+    /// drawn) created on the window's D3D11 device ([`Window::gpu_context`]); any other view
+    /// is skipped with a warning. Keep a [`crate::SurfaceTexture`] to check a view once
+    /// rather than every paint.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: impl Into<crate::SurfaceSource>,
+    ) {
+        self.paint_gpu_surface(crate::gpu_surface(bounds, texture));
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
@@ -7794,6 +7853,30 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The device this window renders with, for applications rendering their own surfaces
+    /// ([`Window::paint_gpu_surface`]). `None` while it has none (device recovery).
+    ///
+    /// The device changes when it's lost and made again: compare it with the one your
+    /// textures were made on and remake them when it differs.
+    pub fn gpu_context(&self) -> Option<crate::GpuContext> {
+        self.platform_window.gpu_context()
+    }
+
+    /// The D3D11 device this window renders with and its immediate context, if it renders
+    /// with D3D11. See [`Window::gpu_context`].
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_device(
+        &self,
+    ) -> Option<(
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    )> {
+        match self.gpu_context()? {
+            crate::GpuContext::D3D11 { device, context } => Some((device, context)),
+            _ => None,
+        }
     }
 
     /// Performs the platform's titlebar double-click action where supported.

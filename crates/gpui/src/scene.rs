@@ -1215,14 +1215,18 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
+/// GPU content painted with [`crate::Window::paint_gpu_surface`], in scaled pixels.
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The element opacity inherited where it was painted, as for an image.
+    pub opacity: f32,
+    pub alpha_mode: crate::AlphaMode,
+    pub source: crate::SurfaceSource,
 }
 
 impl From<PaintSurface> for Primitive {

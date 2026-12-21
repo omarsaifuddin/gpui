@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    Size, SubpixelSprite, SurfaceSource, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -21,6 +22,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 #[cfg(debug_assertions)]
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_SDK_VERSION, ID3D11Device1, ID3DDeviceContextState,
+};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -119,6 +123,14 @@ pub struct D3D11Renderer {
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
 
+    /// The view each of the scene's surfaces draws this frame, if it can be drawn.
+    surface_views: Vec<Option<ID3D11ShaderResourceView>>,
+    /// Their instances, in scene order (a skipped surface keeps its slot).
+    surface_sprites: Vec<PolychromeSprite>,
+    /// A clean pipeline state that surface passes run in, so they and GPUI can't disturb
+    /// each other's state.
+    pass_state: Option<ID3DDeviceContextState>,
+
     /// Declared last because dropping it flushes the context, which has to happen
     /// after the fields above release their resources.
     devices: Option<DirectXRendererDevices>,
@@ -159,6 +171,9 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// Surfaces draw with the polychrome sprite shaders, one instance each, from their own
+    /// buffer, each with its own texture bound.
+    surfaces: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -302,6 +317,9 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            surface_views: Vec::new(),
+            surface_sprites: Vec::new(),
+            pass_state: None,
         })
     }
 
@@ -338,6 +356,12 @@ impl D3D11Renderer {
     #[cfg(test)]
     pub(crate) fn render_target(&self) -> Option<ID3D11Texture2D> {
         self.resources.as_ref()?.render_target.clone()
+    }
+
+    /// The device and immediate context this renderer draws with, unless it has lost them.
+    pub fn device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let devices = self.devices.as_ref()?;
+        Some((devices.device.clone(), devices.device_context.clone()))
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
@@ -475,6 +499,8 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        // The pass state belongs to the old device.
+        self.pass_state = None;
         self.skip_draws = true;
         Ok(())
     }
@@ -501,6 +527,7 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.prepare_surfaces(scene);
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
@@ -560,7 +587,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -837,6 +864,14 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !self.surface_sprites.is_empty() {
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &self.surface_sprites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -982,9 +1017,101 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    /// Resolves each surface to the view it draws this frame, running passes (in paint order,
+    /// before GPUI binds its own state) and checking textures, and builds their instances.
+    fn prepare_surfaces(&mut self, scene: &Scene) {
+        self.surface_views.clear();
+        self.surface_sprites.clear();
+        if scene.surfaces.is_empty() {
+            return;
+        }
+        let Some(devices) = self.devices.as_ref() else {
+            return;
+        };
+        let (device, context) = (devices.device.clone(), devices.device_context.clone());
+        let has_passes = scene
+            .surfaces
+            .iter()
+            .any(|surface| matches!(surface.source, SurfaceSource::D3D11(_)));
+        // Passes run in a clean state of their own; GPUI's comes back after.
+        let mut saved_state = None;
+        if has_passes {
+            if self.pass_state.is_none() {
+                self.pass_state = create_pass_state(&device);
+            }
+            if let (Some(context1), Some(pass_state)) =
+                (devices.device_context1.as_ref(), self.pass_state.as_ref())
+            {
+                // SAFETY: both states belong to this device; the swap is undone below.
+                unsafe { context1.SwapDeviceContextState(pass_state, Some(&mut saved_state)) };
+            }
+        }
+        for surface in &scene.surfaces {
+            let texture = match &surface.source {
+                SurfaceSource::D3D11Texture(texture) => Ok(texture.clone()),
+                SurfaceSource::D3D11(pass) => pass.encode(&device, &context).map_err(|error| {
+                    log::error!("D3D11 surface pass: {error:#}");
+                    "failed its pass"
+                }),
+                _ => Err("isn't a D3D11 surface"),
+            };
+            let checked = texture.and_then(|texture| {
+                let size = texture.check(&device)?;
+                Ok((texture, size))
+            });
+            match checked {
+                Ok((texture, size)) => {
+                    let flags = surface.alpha_mode.shader_bits()
+                        | if texture.is_srgb() {
+                            gpui::SURFACE_SRGB_FLAG
+                        } else {
+                            0
+                        };
+                    self.surface_sprites
+                        .push(surface_sprite(surface, size, flags));
+                    self.surface_views.push(Some(texture.view().clone()));
+                }
+                Err(why) => {
+                    warn_surface_once(why);
+                    self.surface_sprites.push(empty_sprite());
+                    self.surface_views.push(None);
+                }
+            }
+        }
+        if let (Some(context1), Some(saved_state)) =
+            (devices.device_context1.as_ref(), saved_state.as_ref())
+        {
+            // SAFETY: restores the state saved above, on the same device.
+            unsafe { context1.SwapDeviceContextState(saved_state, None) };
+        }
+    }
+
+    /// Draws `surfaces[range]`, each instance of the surface pipeline (uploaded in scene order)
+    /// with its own texture. A surface that couldn't be resolved is skipped.
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[PaintSurface],
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let _ = surfaces;
+        for index in range {
+            let Some(Some(view)) = self.surface_views.get(index) else {
+                continue;
+            };
+            self.pipelines.surfaces.draw_range_with_texture(
+                &devices.device_context,
+                &[Some(view.clone())],
+                batch_params,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -1155,6 +1282,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            4,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1168,6 +1302,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1932,6 +2067,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1976,6 +2112,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
+            (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(
@@ -1983,5 +2121,84 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+/// A surface as a polychrome sprite: the whole of its texture (`size`, the drawn mip) over
+/// its bounds, with its corners, opacity and shader flags (in `pad`).
+fn surface_sprite(
+    surface: &PaintSurface,
+    (width, height): (u32, u32),
+    flags: u32,
+) -> PolychromeSprite {
+    PolychromeSprite {
+        order: surface.order,
+        pad: flags,
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: gpui::Bounds {
+                origin: gpui::point(DevicePixels(0), DevicePixels(0)),
+                size: gpui::size(DevicePixels(width as i32), DevicePixels(height as i32)),
+            },
+        },
+        grayscale: false.into(),
+        opacity: surface.opacity,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask,
+        corner_radii: surface.corner_radii,
+    }
+}
+
+/// A clean pipeline state for surface passes (Direct3D 11.1).
+fn create_pass_state(device: &ID3D11Device) -> Option<ID3DDeviceContextState> {
+    let device1: ID3D11Device1 = device.cast().ok()?;
+    let mut state = None;
+    // SAFETY: the feature level array outlives the call; the state is written into `state`.
+    unsafe {
+        device1
+            .CreateDeviceContextState(
+                0,
+                &[device.GetFeatureLevel()],
+                D3D11_SDK_VERSION,
+                &ID3D11Device::IID,
+                None,
+                Some(&mut state),
+            )
+            .log_err()?;
+    }
+    state
+}
+
+/// A sprite that covers nothing, holding a skipped surface's slot in the instance buffer.
+fn empty_sprite() -> PolychromeSprite {
+    PolychromeSprite {
+        order: 0,
+        pad: 0,
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: Default::default(),
+        },
+        grayscale: false.into(),
+        opacity: 0.,
+        bounds: Default::default(),
+        content_mask: Default::default(),
+        corner_radii: Default::default(),
+    }
+}
+
+fn warn_surface_once(why: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("skipping a GPU surface that {why}");
     }
 }

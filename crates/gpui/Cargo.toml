@@ -154,13 +154,13 @@ jiff = { workspace = true, features = ["js"] }
 
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+objc2.workspace = true
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLCommandBuffer", "MTLDevice", "MTLTexture"] }
 objc2-core-foundation.workspace = true
 objc2-core-video = { workspace = true, features = ["CVPixelBuffer"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 log.workspace = true
-objc2 = { workspace = true, optional = true }
-objc2-metal = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
@@ -168,6 +168,9 @@ libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_WindowsProgramming",
@@ -194,6 +197,10 @@ proptest.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_renderer_d3d11.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
@@ -218,6 +225,10 @@ path = "examples/native_view.rs"
 [[example]]
 name = "native_view_appkit_field"
 path = "examples/native_view_appkit_field.rs"
+
+[[example]]
+name = "surface_stress"
+path = "examples/surface_stress.rs"
 
 [[example]]
 name = "hello_world"

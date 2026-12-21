@@ -49,6 +49,7 @@ mod focus;
 mod geometry;
 mod gestures;
 mod global;
+mod gpu_surface;
 mod image_format;
 mod input;
 mod inspector;
@@ -175,7 +176,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
@@ -208,6 +208,7 @@ pub use gestures::{
     ScrollPhysics,
 };
 pub use global::{Global, ReadGlobal, UpdateGlobal};
+pub use gpu_surface::*;
 pub use image_format::{ClipboardImagePreferences, ImageFormat, ImageFormatIter};
 pub use input::{ElementInputHandler, EntityInputHandler};
 pub use inspector::InspectorElementId;

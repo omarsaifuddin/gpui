@@ -6,6 +6,8 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+#[cfg(all(test, feature = "test-support"))]
+mod surface_tests;
 
 use std::sync::{
     Arc,
