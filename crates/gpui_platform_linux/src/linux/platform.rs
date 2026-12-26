@@ -24,14 +24,12 @@ use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
-use crate::linux::{
-    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
-};
+use crate::linux::{Backend, DisplayConnection, LinuxDispatcher, select_backend};
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
+    CursorStyle, ForegroundExecutor, ForegroundSession, GraphicalEnvironment, HeadlessWindows,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, Task, WindowAppearance, WindowButtonLayout, WindowParams,
     WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -83,6 +81,8 @@ pub(crate) type LinuxTextSystem = cfg_select! {
 };
 
 pub(crate) struct LinuxCommon {
+    foreground_session: Rc<ForegroundSession>,
+    main_ping: calloop::ping::Ping,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -117,10 +117,11 @@ impl LinuxCommon {
         signal: LoopSignal,
     ) -> (
         Self,
-        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::ping::PingSource,
         calloop::channel::Channel<SystemPowerEvent>,
     ) {
-        let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
+        let (main_ping, main_source) =
+            calloop::ping::make_ping().expect("Failed to create a Ping.");
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
@@ -130,11 +131,18 @@ impl LinuxCommon {
 
         let callbacks = PlatformHandlers::default();
 
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
-
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let dispatcher = Arc::new(LinuxDispatcher::new());
+        let foreground_session = Rc::new(ForegroundSession::new(dispatcher, {
+            let main_ping = main_ping.clone();
+            move |_dispatch| {
+                main_ping.ping();
+            }
+        }));
+        let foreground_executor = foreground_session.executor();
 
         let common = LinuxCommon {
+            foreground_session,
+            main_ping,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -156,7 +164,7 @@ impl LinuxCommon {
             after_runnable: None,
         };
 
-        (common, main_receiver, power_receiver)
+        (common, main_source, power_receiver)
     }
 
     pub(crate) fn start_power_listener(&mut self) {
@@ -178,29 +186,36 @@ impl LinuxCommon {
     pub(crate) fn register_sources(
         common: &Rc<RefCell<Self>>,
         loop_handle: &calloop::LoopHandle<'static, ()>,
-        main_receiver: PriorityQueueCalloopReceiver<RunnableVariant>,
+        main_source: calloop::ping::PingSource,
         power_receiver: calloop::channel::Channel<SystemPowerEvent>,
     ) -> anyhow::Result<()> {
+        let (session, main_ping) = {
+            let common = common.borrow();
+            (common.foreground_session.clone(), common.main_ping.clone())
+        };
         loop_handle
-            .insert_source(main_receiver, {
+            .insert_source(main_source, {
                 let loop_handle = loop_handle.clone();
                 let common = common.clone();
-                move |event, _, _| {
-                    if let calloop::channel::Event::Msg(runnable) = event {
-                        let common = common.clone();
-                        loop_handle.insert_idle(move |_| {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            gpui::profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            gpui::profiler::save_task_timing();
-
+                move |(), &mut (), _| {
+                    let common = common.clone();
+                    let session = session.clone();
+                    let main_ping = main_ping.clone();
+                    loop_handle.insert_idle(move |_| {
+                        let pending = session.pending_turns();
+                        for _ in 0..pending {
+                            if !session.turn() {
+                                break;
+                            }
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
                             }
-                        });
-                    }
+                        }
+                        if session.has_pending_turns() {
+                            main_ping.ping();
+                        }
+                    });
                 }
             })
             .map_err(|error| anyhow!("failed to register foreground executor: {error}"))?;

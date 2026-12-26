@@ -89,11 +89,13 @@ pub(crate) trait SessionHost {
     /// [`LocalSession::turn`] instead of propagating to the task's awaiter.
     fn unwinds_panics(&self) -> bool;
 
-    /// Blocks `session_id` until `future` completes or `timeout` elapses.
+    /// Blocks `session_id` (or all sessions if `None`) until `future` completes
+    /// or `timeout` elapses.
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
-        session_id: SessionId,
+        scheduler: &dyn Scheduler,
+        session_id: Option<SessionId>,
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     );
@@ -110,7 +112,8 @@ impl SessionHost for ThreadHost {
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
-        _session_id: SessionId,
+        scheduler: &dyn Scheduler,
+        _session_id: Option<SessionId>,
         mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
@@ -140,6 +143,7 @@ impl SessionHost for ThreadHost {
         });
         let waker = Waker::from(unpark.clone());
         let mut cx = Context::from_waker(&waker);
+        let mut timed_park_guard = None;
         while future.as_mut().poll(&mut cx).is_pending() {
             loop {
                 // Checked even after a wake, as a busy future may never stop waking itself.
@@ -152,7 +156,11 @@ impl SessionHost for ThreadHost {
                     break;
                 }
                 match remaining {
-                    Some(remaining) => thread::park_timeout(remaining),
+                    Some(remaining) => {
+                        let _guard =
+                            timed_park_guard.get_or_insert_with(|| scheduler.prepare_timed_park());
+                        thread::park_timeout(remaining);
+                    }
                     None => thread::park(),
                 }
             }
@@ -291,6 +299,11 @@ impl LocalSession {
         None
     }
 
+    /// Number of turns currently queued in this session's inbox.
+    pub fn pending_turns(&self) -> usize {
+        self.0.inbox.len()
+    }
+
     /// Whether the session is closed, or could be without cancelling anything.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_finished(&self) -> bool {
@@ -370,7 +383,17 @@ impl SessionState {
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
-        self.host.block(self.session_id, future, timeout);
+        self.host.block(
+            self.scheduler.as_ref(),
+            Some(self.session_id),
+            future,
+            timeout,
+        );
+    }
+
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub(crate) fn block_all(&self, future: Pin<&mut dyn Future<Output = ()>>) {
+        self.host.block(self.scheduler.as_ref(), None, future, None);
     }
 
     pub(crate) fn handle(&self) -> SessionHandle {

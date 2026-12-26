@@ -235,6 +235,16 @@ impl Inbox {
         self.closed.load(Acquire)
     }
 
+    /// Number of turns currently queued in the inbox.
+    pub(super) fn len(&self) -> usize {
+        let queue = self.queue.lock();
+        match &queue.phase {
+            Phase::Open(_) => queue.messages.len(),
+            Phase::CancelRequested(_) => 1,
+            Phase::Draining | Phase::Closed => 0,
+        }
+    }
+
     /// Whether nothing is queued and no [`SessionHandle`] can queue anything.
     pub(super) fn is_unused(&self) -> bool {
         let queue = self.queue.lock();

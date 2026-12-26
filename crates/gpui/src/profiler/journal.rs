@@ -457,6 +457,17 @@ impl ForegroundRunnableCounter {
             });
     }
 
+    pub(crate) fn discard(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(count))
+            });
+    }
+
     fn has_runnables(&self) -> bool {
         self.0.load(Ordering::Acquire) > 0
     }
@@ -3603,7 +3614,7 @@ mod tests {
     fn task_timing(start: Instant, end: Instant) -> TaskTiming {
         TaskTiming {
             location: std::panic::Location::caller(),
-            spawned: SpawnTime(start),
+            spawned: SpawnTime::new(start),
             start,
             end: YieldTime(end),
         }

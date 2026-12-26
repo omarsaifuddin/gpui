@@ -173,6 +173,12 @@ pub trait Scheduler: Send + Sync {
         None
     }
 
+    /// Acquires an optional platform guard held while parking a thread with a
+    /// timeout, such as raised OS timer resolution on Windows.
+    fn prepare_timed_park(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     /// Schedule a background task with the given priority.
     fn schedule_background_with_priority(
         &self,

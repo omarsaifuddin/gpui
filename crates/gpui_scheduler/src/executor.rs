@@ -121,6 +121,23 @@ impl LocalExecutor {
         }
     }
 
+    /// Blocks until `future` completes while allowing tasks spawned on this
+    /// executor's own session to run under [`TestScheduler`](crate::TestScheduler).
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub fn block_test<Fut: Future>(&self, future: Fut) -> Fut::Output {
+        use std::cell::Cell;
+
+        let output = Cell::new(None);
+        let future = async {
+            output.set(Some(future.await));
+        };
+        let mut future = std::pin::pin!(future);
+
+        self.session.block_all(future.as_mut());
+
+        output.take().expect("block_test future did not complete")
+    }
+
     /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
