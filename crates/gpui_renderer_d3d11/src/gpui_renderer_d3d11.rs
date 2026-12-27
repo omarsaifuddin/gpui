@@ -23,6 +23,49 @@ pub use directx_renderer::D3D11Renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
 
+/// The renderer's D3D11 device and DirectComposition helpers for application-owned layers.
+pub mod external {
+    pub use crate::directx_renderer::{
+        Overlay, composition_tree, create_swap_chain_for_composition, set_underlay,
+    };
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
+    use windows::core::Interface as _;
+
+    struct Shared {
+        device: Option<(ID3D11Device, ID3D11DeviceContext)>,
+        /// Bumped when the device is replaced: textures made on the old one are gone.
+        generation: u64,
+    }
+
+    // SAFETY: the device is free-threaded; the context is only used on the thread GPUI
+    // renders on, as the module's contract says.
+    unsafe impl Send for Shared {}
+
+    static SHARED: Mutex<Shared> = Mutex::new(Shared {
+        device: None,
+        generation: 0,
+    });
+
+    /// The renderer's device and its immediate context, and which device it is (it changes
+    /// when the device is lost and made again).
+    pub fn device() -> Option<(ID3D11Device, ID3D11DeviceContext, u64)> {
+        let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        s.device.clone().map(|(d, c)| (d, c, s.generation))
+    }
+
+    pub(crate) fn set_device(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if s.device
+            .as_ref()
+            .is_none_or(|(d, _)| d.as_raw() != device.as_raw())
+        {
+            s.generation += 1;
+        }
+        s.device = Some((device.clone(), context.clone()));
+    }
+}
+
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
 pub struct FontRenderingParams {

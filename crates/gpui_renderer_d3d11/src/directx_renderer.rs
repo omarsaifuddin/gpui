@@ -199,7 +199,43 @@ impl Drop for Annotation<'_> {
     }
 }
 
+thread_local! {
+    static UNDERLAYS: std::cell::RefCell<
+        std::collections::HashMap<isize, (IDCompositionDevice, IDCompositionVisual)>,
+    > = Default::default();
+}
+
+/// The window's composition tree for application-owned sprite visuals. Reacquire
+/// after device replacement and remove only visuals added by the caller.
+pub fn composition_tree(hwnd: HWND) -> Result<(IDCompositionDevice, IDCompositionVisual)> {
+    UNDERLAYS
+        .with_borrow(|windows| windows.get(&(hwnd.0 as isize)).cloned())
+        .context("no DirectComposition target")
+}
+
+/// Attach or remove a separately presented swap chain behind this window's GPUI surface.
+/// Call on the window thread, and reattach after device replacement.
+pub fn set_underlay(hwnd: HWND, chain: Option<&IDXGISwapChain1>) -> Result<()> {
+    UNDERLAYS.with_borrow(|windows| {
+        let (device, root) = windows
+            .get(&(hwnd.0 as isize))
+            .context("no DirectComposition target")?;
+        // SAFETY: both COM objects belong to this window's live composition tree.
+        unsafe {
+            root.SetContent(
+                chain
+                    .map(|c| c.cast::<windows::core::IUnknown>())
+                    .transpose()?
+                    .as_ref(),
+            )?;
+            device.Commit()?;
+        }
+        Ok(())
+    })
+}
+
 struct DirectComposition {
+    hwnd: HWND,
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
@@ -1348,6 +1384,84 @@ impl DirectXRenderPipelines {
     }
 }
 
+/// A positioned, premultiplied layer above or beneath the UI, owned by its window thread.
+pub struct Overlay {
+    device: IDCompositionDevice,
+    root: IDCompositionVisual,
+    visual: IDCompositionVisual,
+    position: (i32, i32),
+}
+
+impl Overlay {
+    /// A layer beneath GPUI's visual (but over the underlay), seen where GPUI is clear.
+    pub fn new(hwnd: HWND, chain: &IDXGISwapChain1, position: (i32, i32)) -> Result<Self> {
+        Self::insert(hwnd, chain, position, true)
+    }
+
+    /// A layer over everything GPUI draws.
+    pub fn above(hwnd: HWND, chain: &IDXGISwapChain1, position: (i32, i32)) -> Result<Self> {
+        Self::insert(hwnd, chain, position, false)
+    }
+
+    // With no reference visual, DirectComposition puts a visual added with `insertAbove`
+    // behind its siblings, and one added without it in front of them.
+    fn insert(
+        hwnd: HWND,
+        chain: &IDXGISwapChain1,
+        position: (i32, i32),
+        behind: bool,
+    ) -> Result<Self> {
+        let (device, root) = composition_tree(hwnd)?;
+        // SAFETY: both visuals belong to the same live device. The visual
+        // keeps the swap chain alive until removal.
+        unsafe {
+            let visual = device.CreateVisual()?;
+            visual.SetContent(chain)?;
+            visual.SetOffsetX2(position.0 as f32)?;
+            visual.SetOffsetY2(position.1 as f32)?;
+            root.AddVisual(&visual, behind, None)?;
+            let layer = Self {
+                device,
+                root,
+                visual,
+                position,
+            };
+            layer.device.Commit()?;
+            Ok(layer)
+        }
+    }
+
+    pub fn move_to(&mut self, position: (i32, i32)) -> Result<()> {
+        if position != self.position {
+            // SAFETY: the layer owns its device and attached visual.
+            unsafe {
+                self.visual.SetOffsetX2(position.0 as f32)?;
+                self.visual.SetOffsetY2(position.1 as f32)?;
+                self.device.Commit()?;
+            }
+            self.position = position;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        // SAFETY: the layer retains both visuals even after device loss.
+        unsafe {
+            let _ = self.root.RemoveVisual(&self.visual);
+            let _ = self.device.Commit();
+        }
+    }
+}
+
+impl Drop for DirectComposition {
+    fn drop(&mut self) {
+        let _ =
+            UNDERLAYS.try_with(|windows| windows.borrow_mut().remove(&(self.hwnd.0 as isize)));
+    }
+}
+
 impl DirectComposition {
     fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
@@ -1355,6 +1469,7 @@ impl DirectComposition {
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
+            hwnd,
             comp_device,
             comp_target,
             comp_visual,
@@ -1362,10 +1477,16 @@ impl DirectComposition {
     }
 
     fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        // SAFETY: the visual and parent are created by the same composition device.
         unsafe {
+            let root = self.comp_device.CreateVisual()?;
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            root.AddVisual(&self.comp_visual, true, None)?;
+            self.comp_target.SetRoot(&root)?;
             self.comp_device.Commit()?;
+            UNDERLAYS.with_borrow_mut(|windows| {
+                windows.insert(self.hwnd.0 as isize, (self.comp_device.clone(), root));
+            });
         }
         Ok(())
     }
@@ -1694,7 +1815,7 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
-fn create_swap_chain_for_composition(
+pub fn create_swap_chain_for_composition(
     dxgi_factory: &IDXGIFactory6,
     device: &ID3D11Device,
     width: u32,
