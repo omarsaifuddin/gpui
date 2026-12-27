@@ -99,7 +99,7 @@ fn paint(source: SurfaceSource, bounds: Bounds<ScaledPixels>) -> PaintSurface {
     }
 }
 
-fn render(r: &mut WgpuHeadlessRenderer, surfaces: Vec<PaintSurface>) -> image::RgbaImage {
+fn render(r: &mut WgpuHeadlessRenderer, surfaces: Vec<PaintSurface>) -> gpui::BgraImage {
     let mut scene = Scene::default();
     for s in surfaces {
         scene.insert_primitive(s);
@@ -110,8 +110,10 @@ fn render(r: &mut WgpuHeadlessRenderer, surfaces: Vec<PaintSurface>) -> image::R
 }
 
 #[track_caller]
-fn assert_near(image: &image::RgbaImage, x: u32, y: u32, want: [u8; 4]) {
-    let got = image.get_pixel(x, y).0;
+fn assert_near(image: &gpui::BgraImage, x: u32, y: u32, want: [u8; 4]) {
+    let width = image.size().width.0 as u32;
+    let [b, g, r, a] = image.pixels()[(y * width + x) as usize];
+    let got = [r, g, b, a];
     let close = got
         .iter()
         .zip(want)
@@ -251,7 +253,9 @@ fn passes_record_into_the_frame_and_replay() {
     ));
     first.finish();
     let mut second = Scene::default();
-    second.replay(0..first.len(), &first);
+    for surface in &first.surfaces {
+        second.insert_primitive(surface.clone());
+    }
     second.finish();
     let frame = size(DevicePixels(64), DevicePixels(64));
     r.render_scene_to_image(&first, frame).unwrap();

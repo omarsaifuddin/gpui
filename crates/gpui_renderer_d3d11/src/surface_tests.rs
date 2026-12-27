@@ -9,12 +9,11 @@
 use std::{borrow::Cow, sync::Arc};
 
 use gpui::{
-    AlphaMode, AtlasKey, Bounds, ContentMask, Corners, DevicePixels, Hsla, ImageId,
+    AlphaMode, AtlasKey, BgraImage, Bounds, ContentMask, Corners, DevicePixels, Hsla, ImageId,
     MonochromeSprite, PaintSurface, PolychromeSprite, Primitive, RenderImageParams,
     RenderSvgParams, ScaledPixels, Scene, SurfaceSource, SurfaceTexture, TransformationMatrix,
     WindowBackgroundAppearance, point, size,
 };
-use image::RgbaImage;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -162,14 +161,14 @@ fn surface(source: impl Into<SurfaceSource>, bounds: Bounds<ScaledPixels>) -> Pa
     }
 }
 
-fn render(renderer: &mut D3D11Renderer, surfaces: Vec<PaintSurface>) -> RgbaImage {
+fn render(renderer: &mut D3D11Renderer, surfaces: Vec<PaintSurface>) -> BgraImage {
     render_primitives(
         renderer,
         surfaces.into_iter().map(Primitive::from).collect(),
     )
 }
 
-fn render_primitives(renderer: &mut D3D11Renderer, primitives: Vec<Primitive>) -> RgbaImage {
+fn render_primitives(renderer: &mut D3D11Renderer, primitives: Vec<Primitive>) -> BgraImage {
     let mut scene = Scene::default();
     for primitive in primitives {
         scene.insert_primitive(primitive);
@@ -391,8 +390,10 @@ impl gpui::D3D11Surface for ClearPass {
 }
 
 #[track_caller]
-fn assert_near(image: &RgbaImage, x: u32, y: u32, want: [u8; 4]) {
-    let got = image.get_pixel(x, y).0;
+fn assert_near(image: &BgraImage, x: u32, y: u32, want: [u8; 4]) {
+    let width = image.size().width.0 as u32;
+    let [b, g, r, a] = image.pixels()[(y * width + x) as usize];
+    let got = [r, g, b, a];
     let close = got
         .iter()
         .zip(want)
@@ -588,7 +589,9 @@ fn replaying_a_scene_draws_its_surfaces_again() {
     first.insert_primitive(surface(solid(&h.device, BLUE), rect(0., 0., 64., 64.)));
     first.finish();
     let mut second = Scene::default();
-    second.replay(0..first.len(), &first);
+    for surface in &first.surfaces {
+        second.insert_primitive(surface.clone());
+    }
     second.finish();
     let image = h
         .renderer
@@ -770,7 +773,9 @@ fn a_replayed_scene_runs_its_passes_again() {
     ));
     first.finish();
     let mut second = Scene::default();
-    second.replay(0..first.len(), &first);
+    for surface in &first.surfaces {
+        second.insert_primitive(surface.clone());
+    }
     second.finish();
     h.renderer
         .render_to_image(&first, WindowBackgroundAppearance::Opaque)

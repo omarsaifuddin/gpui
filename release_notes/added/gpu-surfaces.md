@@ -1,0 +1,1 @@
+gpui: Add GPU surfaces on D3D11, Metal, and wgpu (`Window::paint_gpu_surface`, `gpu_surface()`, `Window::gpu_context()`, `Window::snapped_size()`, and cross-platform `surface()` element with rounded corners, opacity, and `AlphaMode`).

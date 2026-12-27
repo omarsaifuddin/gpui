@@ -141,7 +141,7 @@ mod tests {
     /// `snapped_size` reports (not its rounded logical width).
     #[crate::test]
     fn surfaces_snap_both_edges_at_fractional_scale(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.5);
         let bounds = Bounds::new(point(px(10.3), px(0.)), size(px(10.3), px(20.)));
         window.draw(
@@ -162,7 +162,7 @@ mod tests {
             },
         );
         let snapped = window.update(|window, _| window.snapped_size(bounds));
-        let painted = last_surface(window);
+        let painted = last_surface(&mut window);
         // 10.3..20.6 logical is 15.45..30.9 device: snapped to 15..31, 16 wide (the width
         // alone, 15.45, would round to 15).
         assert_eq!(painted.bounds.origin.x.0, 15.);
@@ -174,7 +174,7 @@ mod tests {
     /// mode, whatever the platform.
     #[crate::test]
     fn the_element_carries_corners_opacity_and_alpha_mode(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.5);
         window.draw(point(px(0.), px(0.)), size(px(40.), px(40.)), |_, _| {
             surface(SurfaceSource::Renderer(Arc::new(())))
@@ -184,7 +184,7 @@ mod tests {
                 .alpha_mode(AlphaMode::Premultiplied)
                 .into_any_element()
         });
-        let painted = last_surface(window);
+        let painted = last_surface(&mut window);
         assert_eq!(painted.corner_radii.top_left.0, 6.);
         assert_eq!(painted.opacity, 0.5);
         assert_eq!(painted.alpha_mode, AlphaMode::Premultiplied);

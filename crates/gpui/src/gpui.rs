@@ -188,7 +188,7 @@ pub use elements::{
     ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
     ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor, ScrollHandle,
     ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
-    StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
+    StyledText, Surface, Svg, Text, TextLayout, UniformList, UniformListDecoration,
     UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
     container_query, deferred, div, image_cache, img, list, svg, uniform_list,
 };

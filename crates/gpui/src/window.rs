@@ -5898,7 +5898,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let bounds = self.snap_bounds(surface.bounds);
         let content_mask = self.snapped_content_mask();
-        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+        self.rendered_frame.insert_primitive(crate::PaintSurface {
             order: 0,
             bounds,
             content_mask,
